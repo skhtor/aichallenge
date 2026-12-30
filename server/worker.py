@@ -177,6 +177,7 @@ def archive_old_data(conn, cur):
     cutoff = cur.fetchone()
     if cutoff:
         cutoff_id = cutoff["id"]
+        cur.execute("DELETE FROM elo_history WHERE match_id <= %s", (cutoff_id,))
         cur.execute("DELETE FROM match_players WHERE match_id <= %s", (cutoff_id,))
         cur.execute("DELETE FROM matches WHERE id <= %s", (cutoff_id,))
 
