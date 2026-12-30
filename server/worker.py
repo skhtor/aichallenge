@@ -3,6 +3,7 @@ import json
 import os
 import random
 import resource
+import shutil
 import signal
 import subprocess
 import time
@@ -97,23 +98,34 @@ def run_single_game(bot_ids, bot_names, bot_versions, bot_languages, num_players
             cwd=str(ANTS_DIR)
         )
     except Exception:
+        shutil.rmtree(log_dir, ignore_errors=True)
         return None
 
     replay_files = list(log_dir.glob("*.replay"))
     if not replay_files:
         print(f"[Worker] Game failed: {result.stderr[:300]}")
+        shutil.rmtree(log_dir, ignore_errors=True)
         return None
 
-    with open(replay_files[0]) as f:
-        replay_data = json.load(f)
+    try:
+        with open(replay_files[0]) as f:
+            replay_data = json.load(f)
+    except Exception:
+        shutil.rmtree(log_dir, ignore_errors=True)
+        raise
 
     if "error" in replay_data:
         print(f"[Worker] Game error: {replay_data['error'][:200]}")
+        shutil.rmtree(log_dir, ignore_errors=True)
         return None
 
     replay_data["playernames"] = list(bot_names)
-    with open(replay_files[0], "w") as f:
-        json.dump(replay_data, f)
+    try:
+        with open(replay_files[0], "w") as f:
+            json.dump(replay_data, f)
+    except Exception:
+        shutil.rmtree(log_dir, ignore_errors=True)
+        raise
 
     return {
         "scores": replay_data["score"],
@@ -143,6 +155,20 @@ def cleanup_old_replays(conn, cur):
         cur.execute("UPDATE matches SET replay_file = NULL WHERE id = %s", (old["id"],))
 
 
+def sweep_replay_dirs():
+    """Delete replay dirs beyond the newest MAX_REPLAYS + slack, regardless of DB state.
+
+    Backstop for orphans (failed games, pruned DB rows) so the volume cannot fill.
+    Directory names start with a unix timestamp, so name order is age order.
+    """
+    dirs = sorted(
+        (d for d in REPLAYS_DIR.iterdir() if d.is_dir()),
+        key=lambda d: int(d.name.split("_")[0]) if d.name.split("_")[0].isdigit() else 0,
+    )
+    for d in dirs[: max(0, len(dirs) - (MAX_REPLAYS + 10))]:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def archive_old_data(conn, cur):
     """Prune old matches and ELO history to keep DB size bounded."""
     cur.execute(
@@ -151,6 +177,7 @@ def archive_old_data(conn, cur):
     cutoff = cur.fetchone()
     if cutoff:
         cutoff_id = cutoff["id"]
+        cur.execute("DELETE FROM elo_history WHERE match_id <= %s", (cutoff_id,))
         cur.execute("DELETE FROM match_players WHERE match_id <= %s", (cutoff_id,))
         cur.execute("DELETE FROM matches WHERE id <= %s", (cutoff_id,))
 
@@ -246,6 +273,7 @@ def game_loop():
                     )
 
                 cleanup_old_replays(conn, cur)
+                sweep_replay_dirs()
 
                 cur.execute("SELECT COUNT(*) as n FROM matches")
                 match_count = cur.fetchone()["n"]
@@ -258,7 +286,15 @@ def game_loop():
 
         except Exception as e:
             print(f"[Worker] Error: {e}")
-            time.sleep(5)
+            if isinstance(e, OSError) and e.errno == 28:
+                # Disk full: free space before retrying instead of spinning.
+                try:
+                    sweep_replay_dirs()
+                except Exception as sweep_err:
+                    print(f"[Worker] Sweep failed: {sweep_err}")
+                time.sleep(60)
+            else:
+                time.sleep(5)
 
 
 if __name__ == "__main__":
